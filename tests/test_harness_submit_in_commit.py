@@ -1,6 +1,6 @@
 """Translated upstream ``harness-submit-in-commit`` cases: ``whenIdle: "reject"``, and ``submit(tx, draft)``.
 
-Upstream ``test/harness-submit-in-commit.test.ts`` holds 23 cases. 19 are translated here.
+Upstream ``test/harness-submit-in-commit.test.ts`` holds 24 cases. 20 are translated here.
 
 Excluded, telemetry-only (ADR 0002 keeps telemetry out of the port, so there is no span, attribute,
 link, or event to assert):
@@ -336,6 +336,38 @@ async def test_starts_the_run_of_an_idle_input_once_the_commit_is_stored() -> No
     )
     settled = await settled_status(harness, id)
     assert settled["type"] == "input" and settled["status"] == "done"
+    await harness.close(context)
+
+
+async def test_reads_a_submission_by_id_in_a_commit_with_the_entry_its_input_was_placed_at() -> None:
+    setup = chat_setup()
+    setup.faux.set_responses([assistant_message([faux_text("answer")])])
+    opened = await open_chat(ControlledStorage(), setup)
+    harness, root = opened["harness"], opened["root"]
+    id = await harness.commit(
+        lambda tx: root.submit(tx, {"type": "input", "content": "hi"}), context
+    )
+    await settled_status(harness, id)
+
+    async def look(tx: Any) -> Any:
+        submission = await tx.submission(id)
+        entry = (
+            None
+            if submission is None or submission.get("entry") is None
+            else await tx.entry(submission["entry"])
+        )
+        return {
+            "status": None if submission is None else submission.get("status"),
+            "conversationId": None if entry is None else entry.get("conversationId"),
+            "kind": None if entry is None else entry.get("kind"),
+        }
+
+    assert await harness.commit(look, context) == {
+        "status": "done",
+        "conversationId": root.id,
+        "kind": "pi.user",
+    }
+    assert await harness.commit(lambda tx: tx.submission(999_999), context) is None
     await harness.close(context)
 
 
