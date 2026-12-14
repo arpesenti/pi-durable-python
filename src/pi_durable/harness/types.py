@@ -315,6 +315,11 @@ class AgentState(TypedDict, total=False):
     cwd: str
     maxTurns: int
     """Tool rounds one run takes at most (``pi.live.run.turns``); unset, no limit."""
+    compaction: JsonObject
+    """This conversation's compaction settings over the harness's, in the stored camelCase shape;
+    unset, the harness's apply. Resolution reads its ``model_overrides`` entry, then the harness's,
+    then its own fields, then the harness-wide policy, and its ``enabled: false`` also beats the
+    harness's model override. Task-owned children and forks inherit it."""
 
 
 class AgentChange(TypedDict, total=False):
@@ -329,6 +334,9 @@ class AgentChange(TypedDict, total=False):
     cwd: str | None
     maxTurns: int | None
     """``configure()`` raises unless it is an integer ``1`` or more (or ``None``)."""
+    compaction: CompactionSettings | None
+    """Replaces the stored settings as a whole, in the Python-facing shape; ``configure()`` raises
+    unless every token count is an integer ``0`` or more (or ``None``)."""
 
 
 @dataclass(slots=True)
@@ -347,6 +355,9 @@ class Agent:
     max_turns: int | None = None
     """Tool rounds one run takes at most: the round that reaches it runs its tools, then the run ends
     ``unanswered`` with ``turn_limit``. Task-owned children and forks inherit it."""
+    compaction: CompactionSettings | None = None
+    """This conversation's compaction settings over the harness's (``AgentState.compaction``), in the
+    Python-facing shape. Task-owned children and forks inherit it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -392,10 +403,11 @@ class CompactionPolicy(TypedDict, total=False):
 
 
 class CompactionSettings(CompactionPolicy, total=False):
-    """Harness-wide compaction settings with per-model overrides.
+    """Compaction settings of the harness (``HarnessSettings.compaction``) or of one conversation
+    (``AgentState.compaction``).
 
     ``model_overrides`` is keyed by exact ``"provider/modelId"``; each field it sets replaces the
-    harness-wide one for that model, so small- and large-window models can share a harness.
+    general one for that model, so small- and large-window models can share a harness.
     """
 
     model_overrides: Mapping[str, CompactionPolicy]

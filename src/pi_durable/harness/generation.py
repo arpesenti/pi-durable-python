@@ -223,7 +223,7 @@ async def _prepare_phase(task: TaskRecord, runtime: Any, context: Context) -> No
         None
         if compacted is not None
         else threshold_compaction(
-            view, entries, model.context_window, compaction_policy(settings, ref)
+            view, entries, model.context_window, compaction_policy(settings, ref, agent.compaction)
         )
     )
     if threshold == "blocking":
@@ -779,8 +779,14 @@ async def classify(
 
     settings = runtime.settings
     overflow = message.get("stopReason") == "error" and is_context_overflow(message)
-    compaction = compaction_policy(settings, ref)
-    if overflow and compacted is None and compaction.enabled:
+    # The compaction policy governs the overflow decision, so it is read from the conversation's agent
+    # only when an overflow with no compaction yet could act on it.
+    compaction = (
+        compaction_policy(settings, ref, (await runtime.agent(context)).compaction)
+        if overflow and compacted is None
+        else None
+    )
+    if compaction is not None and compaction.enabled:
         view = await runtime.context(conversation_id, context, {"at": cutoff})
         if select_cut(view, compaction.keep_recent_tokens) is not None:
             text = str(message.get("errorMessage") or "Context overflow")

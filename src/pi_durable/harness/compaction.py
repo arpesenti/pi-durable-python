@@ -142,21 +142,40 @@ class _Policy:
     background_tokens: int = 32_768
 
 
-def compaction_policy(settings: Any, model: ModelRef) -> _Policy:
-    """The compaction policy for ``model``: its ``model_overrides`` entry over the harness-wide one."""
+def compaction_policy(
+    settings: Any, model: ModelRef, conversation: Mapping[str, Any] | None = None
+) -> _Policy:
+    """The compaction policy for ``model`` in a conversation, field by field: the conversation's
+    ``model_overrides`` entry, the harness's, the conversation's own fields, then the harness-wide
+    policy. A model-specific value beats a general one, and the conversation beats the harness at
+    the same level. The exception: the conversation's own ``enabled: False`` also beats the
+    harness's model override, since turning compaction off for a conversation does not depend on
+    the model.
+    """
 
-    policy = settings.compaction
-    overrides = policy.get("model_overrides") or {}
-    override = overrides.get(f"{model['provider']}/{model['modelId']}") or {}
+    harness = settings.compaction
+    harness_overrides = harness.get("model_overrides") or {}
+    key = f"{model['provider']}/{model['modelId']}"
+    conversation_overrides = (conversation or {}).get("model_overrides") or {}
+    conversation_model = conversation_overrides.get(key) or {}
+    layers = (conversation_model, harness_overrides.get(key) or {}, conversation or {})
+
+    def field(name: str, default: Any) -> Any:
+        for layer in layers:
+            value = layer.get(name)
+            if value is not None:
+                return value
+        value = harness.get(name)
+        return default if value is None else value
+
+    enabled = conversation_model.get("enabled")
+    if enabled is None:
+        enabled = False if (conversation or {}).get("enabled") is False else field("enabled", True)
     return _Policy(
-        enabled=bool(override.get("enabled", policy.get("enabled", True))),
-        reserve_tokens=int(override.get("reserve_tokens", policy.get("reserve_tokens", 16_384))),
-        keep_recent_tokens=int(
-            override.get("keep_recent_tokens", policy.get("keep_recent_tokens", 20_000))
-        ),
-        background_tokens=int(
-            override.get("background_tokens", policy.get("background_tokens", 32_768))
-        ),
+        enabled=bool(enabled),
+        reserve_tokens=int(field("reserve_tokens", 16_384)),
+        keep_recent_tokens=int(field("keep_recent_tokens", 20_000)),
+        background_tokens=int(field("background_tokens", 32_768)),
     )
 
 
@@ -172,7 +191,7 @@ async def _select_phase(task: TaskRecord, runtime: Any, context: Context) -> Non
     if ref is None or model is None:
         await fail_no_model(runtime, ref, context)
         return
-    policy = compaction_policy(settings, ref)
+    policy = compaction_policy(settings, ref, agent.compaction)
     view = await runtime.context(conversation_id, context)
     cut = select_cut(view, policy.keep_recent_tokens)
     if cut is None:
