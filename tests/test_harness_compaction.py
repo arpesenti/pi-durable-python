@@ -29,6 +29,7 @@ from task_support import Deferred, aborted, completed, deferred, eventually
 from tool_support import add_hooks, add_task, add_tool
 
 from pi_durable import (
+    AgentDoc,
     CompactionTask,
     LiveDoc,
     MemoryStorage,
@@ -2764,4 +2765,103 @@ async def test_applies_the_models_override_when_a_compaction_selects_and_sizes_i
         text("u3", 100),
         text("a3", 100),
     ]
+    await chat.harness.close(context)
+
+
+# ─── Per-conversation compaction settings (#11771) ─────────────────────────
+
+
+async def test_resolves_model_specific_over_general_and_the_conversation_over_the_harness() -> None:
+    cases: list[tuple[dict[str, Any], dict[str, Any], int]] = [
+        ({}, {"reserve_tokens": 500}, 400),
+        (
+            {"model_overrides": {"faux/faux-1": {"reserve_tokens": 250}}},
+            {"reserve_tokens": 500},
+            200,
+        ),
+        (
+            {"model_overrides": {"faux/faux-1": {"reserve_tokens": 250}}},
+            {
+                "reserve_tokens": 500,
+                "model_overrides": {"faux/faux-1": {"reserve_tokens": 125}},
+            },
+            100,
+        ),
+        (
+            {},
+            {"reserve_tokens": 500, "model_overrides": {"faux/other": {"reserve_tokens": 125}}},
+            400,
+        ),
+    ]
+    for harness, conversation, max_tokens in cases:
+        chat = await open_compaction()
+        await history(chat)
+        chat.setup.settings["compaction"] = {**MANUAL, **harness}
+        await chat.root.configure({"compaction": conversation}, context)
+        chat.faux.summaries.append(summary())
+        assert (await result(chat, await chat.root.compact(None, context)))["status"] == "completed"
+        # 0.8 * the resolved reserve_tokens, below the model's 900.
+        assert chat.faux.summary_requests[0]["options"]["maxTokens"] == max_tokens
+        await chat.harness.close(context)
+
+
+async def test_lets_the_conversations_enabled_false_beat_the_harness_model_override() -> None:
+    harness: dict[str, Any] = {
+        **BLOCKING,
+        "reserve_tokens": 0,
+        "model_overrides": {"faux/faux-1": {"enabled": True, "reserve_tokens": 300}},
+    }
+    cases: list[tuple[dict[str, Any] | None, int]] = [
+        (None, 1),
+        ({"enabled": False}, 0),
+        ({"enabled": False, "model_overrides": {"faux/faux-1": {"enabled": True}}}, 1),
+    ]
+    for conversation, summaries in cases:
+        chat = await open_compaction(context_window=1_000)
+        await history(chat)
+        chat.setup.settings["compaction"] = harness
+        await chat.root.configure({"compaction": conversation}, context)
+        chat.faux.summaries.append(summary())
+        await turn(chat, text("u4", 200), "a4")
+        assert len(chat.faux.summary_requests) == summaries
+        await chat.harness.close(context)
+
+
+async def test_skips_overflow_compaction_when_the_conversation_turns_compaction_off() -> None:
+    chat = await open_compaction()
+    await history(chat)
+    chat.setup.settings["compaction"] = {**MANUAL, "enabled": True}
+    await chat.root.configure({"compaction": {"enabled": False}}, context)
+    chat.faux.agent.append(failure(OVERFLOW))
+    submission = await chat.root.submit({"type": "input", "content": text("u4", 100)}, context)
+    assert (await submission.wait(context))["status"] == "unanswered"
+    assert len(chat.faux.summary_requests) == 0
+    await chat.harness.close(context)
+
+
+async def test_drops_undefined_fields_rejects_bad_token_counts_and_clears_on_null() -> None:
+    chat = await open_compaction()
+    settings = {
+        "keep_recent_tokens": 0,
+        "enabled": None,
+        "model_overrides": {"faux/faux-1": {"reserve_tokens": 10}},
+    }
+    await chat.root.configure({"compaction": settings}, context)
+
+    async def stored() -> Any:
+        snapshot = await chat.harness.snapshot(AgentDoc, chat.root.id, context)
+        return None if snapshot is None else snapshot.get("compaction")
+
+    expected = {"keepRecentTokens": 0, "modelOverrides": {"faux/faux-1": {"reserveTokens": 10}}}
+    assert await stored() == expected
+    for bad in (
+        {"reserve_tokens": -1},
+        {"model_overrides": {"faux/faux-1": {"background_tokens": 1.5}}},
+    ):
+        with pytest.raises(ValueError, match="must be an integer 0 or more"):
+            await chat.root.configure({"compaction": bad}, context)
+    # A rejected change leaves the stored settings as they were.
+    assert await stored() == expected
+    await chat.root.configure({"compaction": None}, context)
+    assert await stored() is None
     await chat.harness.close(context)

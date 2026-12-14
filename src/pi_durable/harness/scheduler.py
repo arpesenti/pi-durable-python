@@ -1897,9 +1897,9 @@ class TaskScheduler:
             self._wake_due()
             # The candidates are chosen in a decision region: a record an earlier admitted commit
             # replaced is reread once that commit publishes, so nothing is reserved on a stale one.
-            plan = await self._region(self._plan_reservation, self._reload_scopes)
-            for id in plan["dropped"]:
-                self._runnable.discard(id)
+            # The pass takes the candidates out of the set while it plans, so a task made a candidate
+            # meanwhile is not dropped by the pass's stale decision.
+            plan = await self._plan_candidates()
             if plan["cascade"]:
                 self._cascade_pending = True
                 self._schedule_reconcile()
@@ -2075,8 +2075,35 @@ class TaskScheduler:
             reached[walked_key] = root
         return root
 
-    def _plan_reservation(self) -> dict[str, Any]:
-        """A reservation pass's decision region: the candidates it drops, and the records to reserve.
+    async def _plan_candidates(self) -> dict[str, Any]:
+        """Plan a reservation pass over the candidates, taken out of ``_runnable`` while it plans: a
+        task made a candidate meanwhile, such as a waiter whose last task ended, lands in the fresh
+        set, so the pass's decision to drop it cannot erase that. The candidates not dropped go back
+        in front of the fresh set, unless they ended or hold meanwhile.
+        """
+
+        candidates = self._runnable
+        self._runnable = set()
+        dropped: set[TaskId] = set()
+        try:
+            plan = await self._region(
+                lambda: self._plan_reservation(candidates), self._reload_scopes
+            )
+            dropped = set(plan["dropped"])
+            return plan
+        finally:
+            merged: set[TaskId] = set()
+            for id in candidates:
+                record = self._live.get(id)
+                status = None if record is None else record["state"]["status"]
+                if id not in dropped and status is not None and status != "completing":
+                    merged.add(id)
+            merged.update(self._runnable)
+            self._runnable = merged
+
+    def _plan_reservation(self, candidates: set[TaskId]) -> dict[str, Any]:
+        """A reservation pass's decision region over the taken candidates: the candidates it drops,
+        and the records to reserve.
 
         Iterating the candidates is not keyed: a pass that misses a task a pending commit makes
         runnable only delays it. A record it does read is keyed, so a reservation never stands on a
@@ -2086,7 +2113,7 @@ class TaskScheduler:
         dropped: list[TaskId] = []
         ready: list[AnyTaskRecord] = []
         cascade = False
-        for id in list(self._runnable):
+        for id in candidates:
             if id in self._invocations:
                 dropped.append(id)
                 continue

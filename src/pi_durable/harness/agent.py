@@ -13,6 +13,7 @@ from .types import (
     DEFAULT_AFTER_FAILED_RUN,
     DEFAULT_RESTART_LIMIT,
     Agent,
+    CompactionSettings,
     Extension,
     PromptSection,
     RegistrySnapshot,
@@ -152,6 +153,8 @@ async def configure(tx: Transaction, conversation_id: ConversationId, change: Ma
     for key, value in change.items():
         if _CHANGE_FIELDS.get(key, key) == "maxTurns":
             _check_max_turns(value)
+        elif _CHANGE_FIELDS.get(key, key) == "compaction":
+            _check_compaction(value)
     state = await tx.doc(AgentDoc, conversation_id)
     for key, value in change.items():
         field = _CHANGE_FIELDS.get(key, key)
@@ -161,6 +164,8 @@ async def configure(tx: Transaction, conversation_id: ConversationId, change: Ma
             state.pop(field, None)
         elif field in ("extensions", "tools", "modelTools"):
             state[field] = _names(value)
+        elif field == "compaction":
+            state[field] = _stored_compaction(value)
         else:
             state[field] = value
 
@@ -171,6 +176,100 @@ def _check_max_turns(value: Any) -> None:
     if value is None or (isinstance(value, int) and not isinstance(value, bool) and value >= 1):
         return
     raise ValueError(f"maxTurns must be an integer 1 or more, got {value!r}")
+
+
+_COMPACTION_TOKEN_FIELDS = (
+    ("reserve_tokens", "reserveTokens"),
+    ("keep_recent_tokens", "keepRecentTokens"),
+    ("background_tokens", "backgroundTokens"),
+)
+
+
+def _check_compaction(value: Any) -> None:
+    """Reject settings that are not a mapping, or whose token counts are not integers ``0`` or more;
+    ``None`` clears them, as any field. A rejected change leaves the stored settings as they were.
+    """
+
+    if value is None:
+        return
+    _check_compaction_policy(value, "compaction")
+    _check_compaction_overrides(value.get("model_overrides"), "compaction.model_overrides")
+
+
+def _check_compaction_policy(policy: Any, label: str) -> None:
+    if not isinstance(policy, Mapping):
+        raise ValueError(f"{label} must be a mapping, got {policy!r}")
+    for python_key, stored_key in _COMPACTION_TOKEN_FIELDS:
+        token = policy.get(python_key)
+        if token is None:
+            continue
+        if not (isinstance(token, int) and not isinstance(token, bool) and token >= 0):
+            raise ValueError(f"{label}.{stored_key} must be an integer 0 or more, got {token!r}")
+
+
+def _check_compaction_overrides(overrides: Any, label: str) -> None:
+    if overrides is None:
+        return
+    if not isinstance(overrides, Mapping):
+        raise ValueError(f"{label} must be a mapping, got {overrides!r}")
+    for key, override in overrides.items():
+        _check_compaction_policy(override, f"{label}[{key!r}]")
+
+
+def _stored_compaction(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """The stored copy of a conversation's compaction settings: camelCase, without undefined fields."""
+
+    stored: dict[str, Any] = {}
+    if settings.get("enabled") is not None:
+        stored["enabled"] = settings["enabled"]
+    for python_key, stored_key in _COMPACTION_TOKEN_FIELDS:
+        if settings.get(python_key) is not None:
+            stored[stored_key] = settings[python_key]
+    overrides = settings.get("model_overrides")
+    if overrides is not None:
+        stored["modelOverrides"] = {
+            key: _stored_compaction_policy(override) for key, override in overrides.items()
+        }
+    return stored
+
+
+def _stored_compaction_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
+    stored: dict[str, Any] = {}
+    if policy.get("enabled") is not None:
+        stored["enabled"] = policy["enabled"]
+    for python_key, stored_key in _COMPACTION_TOKEN_FIELDS:
+        if policy.get(python_key) is not None:
+            stored[stored_key] = policy[python_key]
+    return stored
+
+
+def _resolved_compaction(stored: Any) -> CompactionSettings | None:
+    """The stored camelCase copy back to the Python-facing shape, for ``Agent.compaction``."""
+
+    if stored is None:
+        return None
+    resolved: dict[str, Any] = {}
+    if stored.get("enabled") is not None:
+        resolved["enabled"] = stored["enabled"]
+    for python_key, stored_key in _COMPACTION_TOKEN_FIELDS:
+        if stored.get(stored_key) is not None:
+            resolved[python_key] = stored[stored_key]
+    overrides = stored.get("modelOverrides")
+    if overrides is not None:
+        resolved["model_overrides"] = {
+            key: _resolved_compaction_policy(override) for key, override in overrides.items()
+        }
+    return cast(CompactionSettings, resolved)
+
+
+def _resolved_compaction_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
+    resolved: dict[str, Any] = {}
+    if policy.get("enabled") is not None:
+        resolved["enabled"] = policy["enabled"]
+    for python_key, stored_key in _COMPACTION_TOKEN_FIELDS:
+        if policy.get(stored_key) is not None:
+            resolved[python_key] = policy[stored_key]
+    return resolved
 
 
 _CHANGE_FIELDS = {
@@ -189,6 +288,7 @@ _AGENT_FIELDS = frozenset(
         "instructions",
         "cwd",
         "maxTurns",
+        "compaction",
     }
 )
 
@@ -320,6 +420,7 @@ def resolve_agent(
         instructions=instructions,
         cwd=stored.get("cwd"),
         max_turns=stored.get("maxTurns"),
+        compaction=_resolved_compaction(stored.get("compaction")),
     )
 
 

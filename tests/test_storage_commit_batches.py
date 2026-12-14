@@ -283,7 +283,7 @@ async def test_a_refused_batch_writes_nothing_of_its_own(create_storage: Any) ->
 
 
 class _FailingCheckHandle:
-    """A transaction handle that fails its global-ID reads from the nth one on."""
+    """A transaction handle that fails the up-front check reads from the nth one on."""
 
     def __init__(self, handle: SqliteExecutor, owner: _FailingCheckDatabase) -> None:
         self._handle = handle
@@ -306,6 +306,10 @@ class _FailingCheckHandle:
         return self._handle.get(sql, *params)
 
     def all(self, sql: str, *params: SqliteValue) -> Awaitable[list[dict[str, Any]]]:
+        if "record_type FROM" in sql:
+            self._owner.check_reads += 1
+            if self._owner.check_reads >= self._owner.fail_from:
+                return self._owner.fail()
         return self._handle.all(sql, *params)
 
 
@@ -323,11 +327,11 @@ class _FailingCheckDatabase:
         self.check_reads = 0
         self._mode = mode
 
-    def fail(self) -> Awaitable[dict[str, Any] | None]:
+    def fail(self) -> Awaitable[Any]:
         if self._mode == "call":
             raise RuntimeError("SQLite is locked")
 
-        async def failed() -> dict[str, Any] | None:
+        async def failed() -> Any:
             raise RuntimeError("SQLite is locked")
 
         return failed()
@@ -355,6 +359,138 @@ class _FailingCheckDatabase:
         return self._delegate.close()
 
 
+class _FailingCopyHandle:
+    """A transaction handle whose copy-source read fails once its owner is armed."""
+
+    def __init__(self, handle: SqliteExecutor, owner: _FailingCopyDatabase) -> None:
+        self._handle = handle
+        self._owner = owner
+
+    def exec(self, sql: str) -> Awaitable[None]:
+        return self._handle.exec(sql)
+
+    def run(self, sql: str, *params: SqliteValue) -> Awaitable[None]:
+        return self._handle.run(sql, *params)
+
+    def run_counted(self, sql: str, *params: SqliteValue) -> Awaitable[int]:
+        return self._handle.run_counted(sql, *params)
+
+    def get(self, sql: str, *params: SqliteValue) -> Awaitable[dict[str, Any] | None]:
+        if self._owner.armed and "SELECT record FROM documents WHERE id = ?" in sql:
+            return self._owner.fail()
+        return self._handle.get(sql, *params)
+
+    def all(self, sql: str, *params: SqliteValue) -> Awaitable[list[dict[str, Any]]]:
+        return self._handle.all(sql, *params)
+
+
+class _FailingCopyDatabase:
+    """A database facade whose copy-source reads fail once armed, as a locked driver's would.
+
+    ``mode`` says when a failing call reports it: when the caller awaits it, or at the call itself.
+    Both are a rejected commit, never a refusal.
+    """
+
+    def __init__(self, delegate: SqliteDatabase, mode: str = "await") -> None:
+        self._delegate = delegate
+        self.armed = False
+        self._mode = mode
+
+    def fail(self) -> Awaitable[Any]:
+        if self._mode == "call":
+            raise RuntimeError("SQLite is locked")
+
+        async def failed() -> Any:
+            raise RuntimeError("SQLite is locked")
+
+        return failed()
+
+    def exec(self, sql: str) -> Awaitable[None]:
+        return self._delegate.exec(sql)
+
+    def run(self, sql: str, *params: SqliteValue) -> Awaitable[None]:
+        return self._delegate.run(sql, *params)
+
+    def run_counted(self, sql: str, *params: SqliteValue) -> Awaitable[int]:
+        return self._delegate.run_counted(sql, *params)
+
+    def get(self, sql: str, *params: SqliteValue) -> Awaitable[dict[str, Any] | None]:
+        return self._delegate.get(sql, *params)
+
+    def all(self, sql: str, *params: SqliteValue) -> Awaitable[list[dict[str, Any]]]:
+        return self._delegate.all(sql, *params)
+
+    def transaction(self, callback: Callable[[SqliteExecutor], Awaitable[Any]]) -> Awaitable[Any]:
+        # A copy reads its source on the transaction handle, so that is the handle that fails.
+        return self._delegate.transaction(lambda handle: callback(_FailingCopyHandle(handle, self)))
+
+    def close(self) -> Awaitable[None]:
+        return self._delegate.close()
+
+
+@pytest.mark.parametrize("mode", ["await", "call"])
+async def test_a_copy_source_read_failure_rejects_the_whole_call(mode: str) -> None:
+    """The first batch passes its checks; the second batch's copy reads its source from the database,
+    so the first is written before that read, which fails -- and the call rejects whole.
+    """
+
+    directory = _temp_directory()
+    path = str(directory / "storage.sqlite")
+    seed = await SqliteStorage.open(await open_posix_sqlite_database(path))
+    root_id = await _create_root(seed)
+    entry_id = EntryId(await seed.mint_id())
+    child_id = ConversationId(await seed.mint_id())
+    source_id = DocumentId(await seed.mint_id())
+    copy_id = DocumentId(await seed.mint_id())
+    await seed.close(context)
+
+    faulty = _FailingCopyDatabase(await open_posix_sqlite_database(path), mode=mode)
+    storage = await SqliteStorage.open(faulty)
+    _OPEN.append(storage)
+    record: Any = {
+        "id": source_id,
+        "kind": "copied",
+        "scope": {"kind": "conversation", "conversationId": root_id},
+        "history": "rewindable",
+        "fork": "asOf",
+    }
+    await commit_writes(
+        storage,
+        [
+            {
+                "type": "document.create",
+                "record": record,
+                "content": {"kind": "base", "version": 1, "value": {"n": 1}},
+            }
+        ],
+        context,
+    )
+    batches: list[list[Any]] = [
+        [{"type": "entry", "value": _entry(entry_id, root_id)}],
+        [
+            {"type": "conversation", "value": {"id": child_id}},
+            {
+                "type": "document.copy",
+                "record": {
+                    **record,
+                    "id": copy_id,
+                    "scope": {"kind": "conversation", "conversationId": child_id},
+                },
+                "source": {"id": source_id, "at": "current"},
+            },
+        ],
+    ]
+    faulty.armed = True
+    receipts: list[tuple[int, Seq]] = []
+    with pytest.raises(RuntimeError, match="was rejected"):
+        await storage.commit_batches(batches, _receive(receipts), context)
+
+    # The batch written before the failed read rolled back with it: unknown outcome, nothing stored.
+    assert receipts == []
+    assert await storage.entry(entry_id, context) is None
+    assert await storage.conversation(child_id, context) is None
+
+
 @pytest.mark.parametrize("mode", ["await", "call"])
 async def test_a_database_error_during_a_check_rejects_the_call_and_stores_nothing(
     mode: str,
@@ -370,7 +506,7 @@ async def test_a_database_error_during_a_check_rejects_the_call_and_stores_nothi
     await seed.close(context)
 
     storage = await SqliteStorage.open(
-        _FailingCheckDatabase(await open_posix_sqlite_database(path), fail_from=2, mode=mode)
+        _FailingCheckDatabase(await open_posix_sqlite_database(path), fail_from=1, mode=mode)
     )
     _OPEN.append(storage)
     receipts: list[tuple[int, Seq]] = []
@@ -384,7 +520,8 @@ async def test_a_database_error_during_a_check_rejects_the_call_and_stores_nothi
             context,
         )
 
-    # Unlike a refusal: no receipt at all, and the batch whose check passed rolled back with it.
+    # Unlike a refusal: no receipt at all, and the whole group rolled back with it -- the checks
+    # read the group's state up front, so the failed read stands before any batch is checked.
     assert receipts == []
     assert await storage.entry(kept_id, context) is None
     assert await storage.entry(second_id, context) is None

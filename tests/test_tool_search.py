@@ -1,8 +1,9 @@
 """Translated upstream ``tool-search`` cases plus the BM25 ranking they rest on.
 
-The six deferred-loading cases are a direct translation of ``test/tool-search.test.ts``: the offered
+The seven deferred-loading cases are a direct translation of ``test/tool-search.test.ts``: the offered
 and deferred sets, load order, ``modelTools`` edits by name, extension reload, forks and reset
-baselines, and an unrelated query. The tokenizer cases pin what the upstream suite reaches only
+baselines, an unrelated query, and a parameter description behind a local ``$ref``. The tokenizer
+cases pin what the upstream suite reaches only
 through the tool: camel-case boundaries, stop words, naive plural stems. The ranker cases translate
 ``test/search.test.ts``'s ``rankDocuments`` cases one for one — every non-Unicode assertion of them
 — over the same fixtures and the same expected orders: term relevance and the limit, the namespace
@@ -406,6 +407,49 @@ async def test_offers_a_deferred_tool_only_once_tool_search_loads_it() -> None:
     assert tools_added(baseline) == ["alpha", "omega", "tool_search"]
     assert tools_added(load) == ["github_get_issue"]
     assert "toolsRemoved" not in load
+    await harness.close(context)
+
+
+async def test_finds_a_tool_by_a_parameter_description_behind_a_local_reference() -> None:
+    # #11803: a description behind a local `$ref` is found, and a definition no property
+    # references is not.
+    chat = setup()
+    add_tool(
+        chat.registry,
+        make_tool(
+            "ledger_inspect",
+            "Inspect records",
+            deferred=True,
+            parameters={
+                "type": "object",
+                "properties": {"options": {"$ref": "#/$defs/options"}},
+                "$defs": {
+                    "options": {
+                        "type": "object",
+                        "properties": {
+                            "mode": {"type": "string", "description": "reconciliation"}
+                        },
+                    },
+                    "unused": {"description": "forecast"},
+                },
+            },
+        ),
+    )
+    chat.faux.set_responses(
+        [
+            calls(["tool_search", {"query": "forecast"}, "c1"]),
+            calls(["tool_search", {"query": "reconciliation"}, "c2"]),
+            DONE,
+        ]
+    )
+    opened = await open_chat(MemoryStorage(), chat)
+    harness, root = opened["harness"], opened["root"]
+    await (await root.submit({"type": "input", "content": "go"}, context)).wait(context)
+    assert tool_result_texts(await all_entries(root)) == [
+        "No matching tools found.",
+        "Loaded 1 tool. They are available from your next call:\n"
+        "- ledger_inspect: Inspect records",
+    ]
     await harness.close(context)
 
 

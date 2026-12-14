@@ -1,10 +1,14 @@
-"""Translated v1.3.0 ``jsonl-storage`` suite, plus the v1.5.0 ``JsonlStorage batches`` cases.
+"""Translated v1.3.0 ``jsonl-storage`` suite, plus the v1.5.0 ``JsonlStorage batches`` cases and
+the v1.5.1 read-only-open cases.
 
 Covers both conformance runs (fresh and across reopen) plus publication ordering, poisoning,
 reclamation, torn-tail truncation, and corruption detection. The batched cases add the file
 backend's own half of the commit contract: one group appended as one write of every marker, a read
 started mid-append held off it, a torn marker recovered as the complete prefix before it, and the
-ID watermark rebuilt from what the files confirm.
+ID watermark rebuilt from what the files confirm. The read-only cases add the viewer's half: a
+directory another process drives opens without writing — torn lines and unconfirmed tails skipped
+in memory, reclamation skipped, ``commit()`` refused — and a recovery that raced a writer's commit
+retries while ``main.jsonl`` changed size.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from pi_durable.storage.jsonl import (
     JsonlStorage,
     JsonlStorageOptions,
     JsonlStoragePoisonedError,
+    JsonlStorageReadOnlyError,
 )
 from pi_durable.testing import (
     StorageConformanceCase,
@@ -1516,3 +1521,148 @@ async def test_rejects_malformed_complete_main_and_sidecar_lines() -> None:
         await JsonlStorage.open(
             str(sidecar_directory), PosixExecutionEnv(cwd=str(sidecar_directory)), context
         )
+
+
+# ─── Read-only open (#11939) ────────────────────────────────────────────────
+
+
+def _directory_bytes(directory: Path) -> dict[str, str]:
+    """Every file of ``directory`` with its bytes, to show an open wrote nothing."""
+
+    return {
+        name: (directory / name).read_bytes().hex()
+        for name in sorted(os.listdir(directory))
+        if (directory / name).is_file()
+    }
+
+
+async def _noop_commit() -> None:
+    return None
+
+
+class RacingEnv(PosixExecutionEnv):
+    """Runs ``race`` once, right before the first read of ``file``, and counts reads of main.jsonl."""
+
+    def __init__(
+        self, *, cwd: str, file: str, race: Callable[[], Awaitable[Any]]
+    ) -> None:
+        super().__init__(cwd=cwd)
+        self.main_reads = 0
+        self._file = file
+        self._race: Callable[[], Awaitable[Any]] | None = race
+
+    async def read_binary_file(
+        self, path: str, read_context: Context
+    ) -> Result[bytes, FileError]:
+        if os.path.basename(path) == "main.jsonl":
+            self.main_reads += 1
+        if os.path.basename(path) == self._file and self._race is not None:
+            race = self._race
+            self._race = None
+            await race()
+        return await super().read_binary_file(path, read_context)
+
+
+async def test_read_only_open_skips_torn_lines_unconfirmed_tails_and_due_reclamation_without_writing() -> (
+    None
+):
+    directory = _temp_directory()
+    env = InstrumentedEnv(cwd=str(directory))
+    storage = await _open_storage(directory, env)
+    await _create_root(storage)
+    live_id = await storage.mint_id()
+    ended_id = await storage.mint_id()
+    await commit_writes(
+        storage,
+        [
+            {"type": "task", "value": _pending_task(live_id)},
+            {"type": "task", "value": _pending_task(ended_id)},
+        ],
+        context,
+    )
+    # The terminal task's sidecar stays behind: its reclamation is due at the next writable open.
+    env.fail(Failure("remove", 1, "before"))
+    await commit_writes(storage, [{"type": "task", "value": _terminal_task(ended_id)}], context)
+    env.clear()
+    assert _file_exists(directory / f"task-{ended_id}.jsonl")
+    unconfirmed = json.dumps(
+        {
+            "format": 1,
+            "type": "record",
+            "seq": 4,
+            "ordinal": 0,
+            "payload": {"type": "task", "value": _pending_task(live_id, "unconfirmed")},
+        }
+    )
+    with (directory / f"task-{live_id}.jsonl").open("a") as sidecar:
+        sidecar.write(unconfirmed + "\n" + '{"format":1')
+    with (directory / "main.jsonl").open("a") as main:
+        main.write('{"format":1,"type":"commit"')
+    (directory / f"task-{live_id}.jsonl.reclaim").write_text("leftover")
+    before = _directory_bytes(directory)
+
+    viewer = await _open_storage(
+        directory, PosixExecutionEnv(cwd=str(directory)), {"read_only": True}
+    )
+    assert await viewer.task(live_id, context) == _pending_task(live_id)
+    assert await viewer.task(ended_id, context) == _terminal_task(ended_id)
+    with pytest.raises(JsonlStorageReadOnlyError):
+        await commit_writes(
+            viewer, [{"type": "task", "value": _pending_task(live_id, "next")}], context
+        )
+    assert _directory_bytes(directory) == before
+
+    # A writable open still repairs the same files.
+    await _open_storage(directory)
+    assert _directory_bytes(directory) != before
+    assert not _file_exists(directory / f"task-{ended_id}.jsonl")
+    assert not _file_exists(directory / f"task-{live_id}.jsonl.reclaim")
+
+
+async def test_read_only_open_keeps_a_torn_only_main_file() -> None:
+    directory = _temp_directory()
+    (directory / "main.jsonl").write_text('{"format":1,"type":"commit"')
+    viewer = await _open_storage(
+        directory, PosixExecutionEnv(cwd=str(directory)), {"read_only": True}
+    )
+    assert await viewer.conversation(ROOT_CONVERSATION_ID, context) is None
+    assert (directory / "main.jsonl").stat().st_size == 27
+
+
+async def test_read_only_open_creates_no_missing_directory() -> None:
+    directory = _temp_directory() / "missing"
+    with pytest.raises(RuntimeError, match="directory listing"):
+        await JsonlStorage.open(
+            str(directory), PosixExecutionEnv(cwd=str(directory)), context, {"read_only": True}
+        )
+    assert not _file_exists(directory)
+
+
+async def test_read_only_open_retries_a_recovery_that_raced_a_writers_commit() -> None:
+    directory = _temp_directory()
+    writer = await _open_storage(directory)
+    await _create_root(writer)
+    task_id = await writer.mint_id()
+    await commit_writes(writer, [{"type": "task", "value": _pending_task(task_id)}], context)
+
+    # The writer ends the task between the viewer's read of main.jsonl and of the task's sidecar, so
+    # the sidecar the viewer's markers need is reclaimed when it reads it.
+    env = RacingEnv(
+        cwd=str(directory),
+        file=f"task-{task_id}.jsonl",
+        race=lambda: commit_writes(
+            writer, [{"type": "task", "value": _terminal_task(task_id)}], context
+        ),
+    )
+    viewer = await _open_storage(directory, env, {"read_only": True})
+    assert await viewer.task(task_id, context) == _terminal_task(task_id)
+    assert env.main_reads == 2
+
+    # Missing confirmed data while main.jsonl stays the same is corruption: no retry.
+    broken_id = await writer.mint_id()
+    await commit_writes(writer, [{"type": "task", "value": _pending_task(broken_id)}], context)
+    (directory / f"task-{broken_id}.jsonl").write_text("")
+    counting = RacingEnv(cwd=str(directory), file="none", race=_noop_commit)
+    with pytest.raises(JsonlCorruptionError, match="Missing confirmed sidecar record"):
+        await JsonlStorage.open(str(directory), counting, context, {"read_only": True})
+    assert counting.main_reads == 1

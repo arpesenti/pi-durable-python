@@ -2,9 +2,10 @@
 
 **Status:** accepted
 
-**Superseded in part:** [ADR 0003](./0003-upstream-1-5-0-scope.md) re-baselines the port on tag
-`v1.5.0` and bounds what that release leaves out. The boundary, the public-surface rule, and the
-naming conventions decided here stand as written.
+**Superseded in part:** [ADR 0003](./0003-upstream-1-5-0-scope.md) and
+[ADR 0004](./0004-upstream-1-5-1-scope.md) re-baseline the port (on tag `v1.5.0`, then `v1.5.1`)
+and bound what those releases leave out. The boundary, the public-surface rule, and the naming
+conventions decided here stand as written.
 
 The previous Python port was an architectural adaptation, not a line-by-line translation, and had
 grown deliberate deviations: non-streaming model access, no execution environment, no hooks or
