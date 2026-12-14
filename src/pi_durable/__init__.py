@@ -188,7 +188,7 @@ from .storage.memory import MemoryStorage, PreparedMemoryCommit
 from .tasks import Task, TaskDefinition, define_task
 from .types import DocumentReader, PhaseHandler, Session, SessionEnd, Tx
 
-__version__ = "1.5.1"
+__version__ = "1.5.2"
 
 __all__ = [
     "add_tools",

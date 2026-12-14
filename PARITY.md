@@ -1,11 +1,11 @@
 # Parity Matrix
 
-**Baseline:** `@earendil-works/pi-durable` **v1.5.1**, tag `v1.5.1`, commit
-`dd30101cfc5b0609411dd80b6f93adbc14db14cf`.
+**Baseline:** `@earendil-works/pi-durable` **v1.5.2**, tag `v1.5.2`, commit
+`b4afdddf44e059c67ccf5097e5317d913521b470`.
 
-**Normative reference:** [`docs/upstream/spec-1.5.1.md`](./docs/upstream/spec-1.5.1.md), with
-[`docs/upstream/group-commit-1.5.1.md`](./docs/upstream/group-commit-1.5.1.md) for the group-commit
-contract behind section 4 (1.5.1 leaves its text unchanged from 1.5.0).
+**Normative reference:** [`docs/upstream/spec-1.5.2.md`](./docs/upstream/spec-1.5.2.md), with
+[`docs/upstream/group-commit-1.5.2.md`](./docs/upstream/group-commit-1.5.2.md) for the group-commit
+contract behind section 4 (1.5.2 leaves both texts unchanged from 1.5.1).
 
 **Decision records:** [`docs/adr/0001-parity-baseline-and-boundary.md`](./docs/adr/0001-parity-baseline-and-boundary.md),
 [`docs/adr/0002-upstream-1-4-0-scope.md`](./docs/adr/0002-upstream-1-4-0-scope.md), and

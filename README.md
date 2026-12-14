@@ -231,7 +231,7 @@ executed by `tests/test_release_docs.py`.
 
 The [usage guide](./docs/usage.md) walks through documents, tasks, the Harness, providers, storage
 backends, and extensions with runnable examples. The normative details are in the
-[vendored specification](./docs/upstream/spec-1.5.1.md); the parity matrix is
+[vendored specification](./docs/upstream/spec-1.5.2.md); the parity matrix is
 [`PARITY.md`](./PARITY.md), and the [audit report](./docs/parity-report.md) lists the translated
 suites and the remaining explicit deviations.
 
