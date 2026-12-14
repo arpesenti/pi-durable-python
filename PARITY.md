@@ -535,7 +535,9 @@ on. The translated cases cover deferred tools staying off the offer until `tool_
 and remaining callable by other tools; the exact result text and `modelTools` `{ add }` write; load
 order rather than registry order; names recorded without the registry, including unknown and
 non-deferred ones, with `remove` winning until a load lifts it; an extension disappearing and
-coming back; per-branch loads and the post-reset baseline; and an unrelated query loading nothing.
+coming back; per-branch loads and the post-reset baseline; an unrelated query loading nothing; and a
+parameter description behind a local `$ref` found by the search, with a definition no property
+references staying out of the search text (1.5.1's #11803 fix; `test_finds_a_tool_by_a_parameter_description_behind_a_local_reference`).
 The unit cases pin tokenization (camel-case and acronym boundaries, stop words, naive plural stems)
 and translate the `rankDocuments` cases of upstream `test/search.test.ts` one for one — every
 non-Unicode assertion of them, over the same fixtures and the same expected orders. The three v1.5.0

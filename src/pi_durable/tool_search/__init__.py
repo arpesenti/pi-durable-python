@@ -8,6 +8,7 @@ The model searches the deferred tools it is not offered yet, and the matches are
 from __future__ import annotations
 
 import math
+import urllib.parse
 from collections.abc import Mapping
 from typing import Any, TypedDict, cast
 
@@ -59,11 +60,42 @@ def _is_object(value: Any) -> bool:
     return isinstance(value, Mapping)
 
 
-def _schema_text(schema: Any, parts: list[str]) -> None:
-    """Schema descriptions and property names, recursively."""
+def _resolve_schema_ref(ref: str, root: Any) -> Any:
+    """Resolve a local ``$ref`` (``#`` or ``#/...``, a JSON pointer) into ``root``; a ref that
+    reaches nothing names nothing, a malformed escape among them.
+    """
+
+    if ref != "#" and not ref.startswith("#/"):
+        return None
+    current: Any = root
+    for segment in ref[2:].split("/"):
+        if not segment:
+            continue
+        key = urllib.parse.unquote(segment).replace("~1", "/").replace("~0", "~")
+        if not isinstance(current, Mapping) or key not in current:
+            return None
+        current = current[key]
+    if isinstance(current, bool):
+        return current
+    return current if isinstance(current, Mapping) else None
+
+
+def _schema_text(schema: Any, root: Any, parts: list[str], seen: set[int]) -> None:
+    """Schema descriptions and property names, recursively, following local ``$ref`` references
+    into ``root``.
+
+    ``seen`` holds the subschemas already reached through a reference, so recursive and shared
+    definitions are read once, and definitions no property references are not read.
+    """
 
     if not _is_object(schema):
         return
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        target = _resolve_schema_ref(ref, root)
+        if _is_object(target) and id(target) not in seen:
+            seen.add(id(target))
+            _schema_text(target, root, parts, seen)
     description = schema.get("description")
     if isinstance(description, str):
         parts.append(description)
@@ -71,20 +103,20 @@ def _schema_text(schema: Any, parts: list[str]) -> None:
     if _is_object(properties):
         for name, property_schema in properties.items():
             parts.append(name)
-            _schema_text(property_schema, parts)
-    _schema_text(schema.get("items"), parts)
+            _schema_text(property_schema, root, parts, seen)
+    _schema_text(schema.get("items"), root, parts, seen)
     for key in ("anyOf", "oneOf", "allOf"):
         variants = schema.get(key)
         if isinstance(variants, (list, tuple)):
             for variant in variants:
-                _schema_text(variant, parts)
+                _schema_text(variant, root, parts, seen)
 
 
 def _search_text(tool: ToolRegistration) -> str:
     """A tool's name, the name with ``_`` as spaces, its description, and its parameters' text."""
 
     parts = [tool.name, tool.name.replace("_", " "), tool.description]
-    _schema_text(tool.parameters, parts)
+    _schema_text(tool.parameters, tool.parameters, parts, {id(tool.parameters)})
     return " ".join(part for part in parts if part.strip() != "")
 
 
