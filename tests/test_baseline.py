@@ -26,11 +26,12 @@ CITED_SUITE = re.compile(r"\btest_[A-Za-z0-9_]+\.py\b")
 
 #: The vendored baselines of earlier releases. They are the audit record of those ports, so their
 #: bytes are frozen here at the values the declaration that followed them found them at: 1.3.0 and
-#: 1.4.0 at the v1.5.0 declaration, 1.5.0 at the v1.5.1 one.
+#: 1.4.0 at the v1.5.0 declaration, 1.5.0 at the v1.5.1 one, 1.5.1 at the v1.5.2 one.
 AUDIT_RECORDS = {
     "spec-1.3.0.md": "5d36a665c22171cda28ed4170b8464b49a9464e41f8da7baa85021c5b3f6de6a",
     "spec-1.4.0.md": "d5938165ea79877f1a1bef74c3ca21a2c34b28c614bc122c6a5c9ffbb9828dff",
     "spec-1.5.0.md": "eeb84ea27e7ba274a385069a2b80cd4a18ac39fd8140d7b2401ef319ebcd9081",
+    "spec-1.5.1.md": "d93bb9fff8b99e8b94ac7a91cae46dce6705f4d6f35479602561c643be223905",
 }
 
 #: The fields the upstream reference must carry, per docs/upstream/README.md's own contract.
@@ -443,6 +444,7 @@ def test_a_row_tested_under_a_section_this_baseline_rewrote_names_its_porting_ti
 ADR_0001 = ADR_DIR / "0001-parity-baseline-and-boundary.md"
 ADR_0003 = ADR_DIR / "0003-upstream-1-5-0-scope.md"
 ADR_0004 = ADR_DIR / "0004-upstream-1-5-1-scope.md"
+ADR_0005 = ADR_DIR / "0005-upstream-1-5-2-scope.md"
 
 #: The four exclusions this baseline records, each with the words its reason must carry so a reader
 #: learns why the port does not have it, not merely that it does not.
@@ -454,13 +456,13 @@ ADR_0003_EXCLUSIONS = {
 }
 
 
-def test_adr_0004_records_this_baseline() -> None:
+def test_adr_0005_records_this_baseline() -> None:
     version, tag, commit = (reference_field(name) for name in ("Version", "Tag", "Commit"))
-    assert ADR_0004.is_file(), "this baseline's scope decisions have no decision record"
-    text = read(ADR_0004)
+    assert ADR_0005.is_file(), "this baseline's scope decisions have no decision record"
+    text = read(ADR_0005)
     for expected in (version, tag, commit):
-        assert expected in text, f"{ADR_0004.name} does not name {expected}"
-    assert f"spec-{version}.md" in text, f"{ADR_0004.name} does not link the vendored specification"
+        assert expected in text, f"{ADR_0005.name} does not name {expected}"
+    assert f"spec-{version}.md" in text, f"{ADR_0005.name} does not link the vendored specification"
 
 
 def test_adr_0003_records_the_four_exclusions_with_their_reasons() -> None:
