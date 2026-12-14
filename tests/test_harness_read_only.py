@@ -1,11 +1,12 @@
 """Translated upstream ``harness-read-only`` cases: a viewer of a session another process drives.
 
-Upstream ``test/harness-read-only.test.ts`` holds 4 cases; all 4 are translated here. None is
+Upstream ``test/harness-read-only.test.ts`` holds 5 cases; all 5 are translated here. None is
 telemetry-only, so none is excluded.
 """
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 from tempfile import mkdtemp
@@ -17,6 +18,8 @@ from session_support import context
 from task_support import eventually
 
 from pi_durable import Harness, LiveDoc, ReadOnlySession, UserEntry
+from pi_durable.env.posix import PosixExecutionEnv
+from pi_durable.storage.jsonl import JsonlStorage
 from pi_durable.storage.sqlite.posix import open_posix_sqlite_storage
 
 _directories: list[str] = []
@@ -102,6 +105,57 @@ async def test_opens_a_session_with_work_running_elsewhere_without_writing() -> 
 
     assert head(path) == before
     assert wakes == []
+    await driver["harness"].close(context)
+
+
+def _directory_bytes(directory: Path) -> dict[str, str]:
+    """Every file of ``directory`` with its bytes, to show an open wrote nothing."""
+
+    return {
+        name: (directory / name).read_bytes().hex()
+        for name in sorted(os.listdir(directory))
+        if (directory / name).is_file()
+    }
+
+
+async def test_opens_a_jsonl_session_with_work_running_elsewhere_without_writing() -> None:
+    directory = mkdtemp(prefix="pi-durable-read-only-jsonl-")
+    _directories.append(directory)
+    setup = chat_setup()
+    setup.faux.set_responses([unanswered()])
+    driver = await open_chat(
+        await JsonlStorage.open(directory, PosixExecutionEnv(cwd=directory), context), setup
+    )
+    await driver["root"].submit({"type": "input", "content": "slow"}, context)
+    await eventually(lambda: setup.faux.call_count == 1)
+    # A torn line, as left by an append in flight.
+    with (Path(directory) / "main.jsonl").open("a") as main:
+        main.write('{"format":1')
+    before = _directory_bytes(Path(directory))
+
+    viewer_setup = chat_setup()
+    viewer = await Harness.open(
+        await JsonlStorage.open(
+            directory, PosixExecutionEnv(cwd=directory), context, {"read_only": True}
+        ),
+        {
+            "models": viewer_setup.models,
+            "registry": viewer_setup.registry,
+            "read_only": True,
+            "on_report": lambda report: viewer_setup.reports.append(report["error"]),
+        },
+        context,
+    )
+    root = await viewer.root(context)
+    assert [entry["kind"] for entry in await all_entries(root)] == [UserEntry.kind]
+    live = live_of(await viewer.snapshot(LiveDoc, root.id, context))
+    run = live.get("run")
+    assert run is not None
+    record = await viewer.get_task(run["taskId"], context)
+    assert record is not None and record["state"]["status"] == "running"
+    await viewer.close(context)
+
+    assert _directory_bytes(Path(directory)) == before
     await driver["harness"].close(context)
 
 

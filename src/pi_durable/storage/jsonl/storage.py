@@ -60,6 +60,8 @@ RECLAIM_SUFFIX = ".reclaim"
 _SIDECAR_NAME = re.compile(r"^(?:doc|task)-(?P<id>0|[1-9]\d*)\.jsonl$")
 _RECLAIM_NAME = re.compile(r"^(?:doc|task)-(?:0|[1-9]\d*)\.jsonl\.reclaim$")
 _MAX_SAFE_INTEGER = 9_007_199_254_740_991
+#: Read-only opens retried after racing a writer's commits; each retry means another commit landed meanwhile.
+_READ_ONLY_OPEN_ATTEMPTS = 5
 _MAIN_ONLY_WRITES = frozenset({"conversation", "entry", "submission", "document.retire"})
 _MAIN_AND_TASK_WRITES = _MAIN_ONLY_WRITES | {"task"}
 
@@ -68,6 +70,12 @@ class JsonlStorageOptions(TypedDict):
     """Options for opening a JSONL directory."""
 
     fsync: NotRequired[bool]
+    read_only: NotRequired[bool]
+    """Open without writing, for a viewer of a directory another process may be writing: recovery
+    skips torn final lines and unconfirmed sidecar tails in memory instead of truncating them,
+    reclaims nothing, and creates no directory. The storage holds the state committed at open and
+    ``commit()`` rejects. Defaults to False.
+    """
 
 
 class JsonlCorruptionError(Exception):
@@ -78,6 +86,14 @@ class JsonlCorruptionError(Exception):
         self.name = "JsonlCorruptionError"
         if cause is not None:
             self.__cause__ = cause
+
+
+class JsonlStorageReadOnlyError(Exception):
+    """``commit()`` on a storage opened with ``read_only: True``. Nothing was written."""
+
+    def __init__(self) -> None:
+        super().__init__("JSONL storage is open read-only")
+        self.name = "JsonlStorageReadOnlyError"
 
 
 class JsonlStoragePoisonedError(Exception):
@@ -99,6 +115,8 @@ class _ParsedLine:
 class _ParsedFile:
     path: str
     lines: list[_ParsedLine]
+    size: int
+    """Bytes read, a torn final line included; 0 for a missing file."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,10 +312,13 @@ class JsonlStorage:
         self._directory = directory
         self._main_path = main_path
         self._fsync = bool(options and options.get("fsync", False))
+        self._read_only = bool(options and options.get("read_only", False))
         self._memory = MemoryStorage()
         self._current_only_documents: set[int] = set()
         self._live_task_sidecars: set[int] = set()
         self._closed = False
+        # Bytes of `main.jsonl` recovery read (`_main_changed`).
+        self._main_size = 0
         self._poison_error: JsonlStoragePoisonedError | None = None
         # Settles once the group being appended is durable; its batches are in memory already.
         self._writing: asyncio.Future[None] | None = None
@@ -309,20 +330,35 @@ class JsonlStorage:
         context: Context,
         options: JsonlStorageOptions | None = None,
     ) -> JsonlStorage:
-        """Open or create a JSONL storage directory using the supplied filesystem."""
+        """Open or create a JSONL storage directory using the supplied filesystem. With ``read_only``,
+        open an existing one without writing; a recovery that fails while ``main.jsonl`` changes raced
+        a writer's commit and is retried.
+        """
 
         absolute = await fs.absolute_path(directory, context)
         if isinstance(absolute, Err):
             raise _error_from_file("path resolution", absolute.error)
-        created = await fs.create_dir(absolute.value, {"recursive": True}, context)
-        if isinstance(created, Err):
-            raise _error_from_file("directory creation", created.error)
+        if not (options and options.get("read_only", False)):
+            created = await fs.create_dir(absolute.value, {"recursive": True}, context)
+            if isinstance(created, Err):
+                raise _error_from_file("directory creation", created.error)
         main_path = await fs.join_path([absolute.value, MAIN_FILE], context)
         if isinstance(main_path, Err):
             raise _error_from_file("path join", main_path.error)
-        storage = JsonlStorage(fs, absolute.value, main_path.value, options)
-        await storage._recover(context)
-        return storage
+        attempt = 1
+        while True:
+            storage = JsonlStorage(fs, absolute.value, main_path.value, options)
+            try:
+                await storage._recover(context)
+                return storage
+            except JsonlCorruptionError:
+                if (
+                    not storage._read_only
+                    or attempt == _READ_ONLY_OPEN_ATTEMPTS
+                    or not await storage._main_changed(context)
+                ):
+                    raise
+                attempt += 1
 
     async def commit_batches(
         self,
@@ -344,6 +380,8 @@ class JsonlStorage:
         """
 
         self._assert_usable()
+        if self._read_only:
+            raise JsonlStorageReadOnlyError()
         seqs: list[Seq] = []
         encoded: list[_EncodedCommit] = []
         reclamations: dict[str, str] = {}
@@ -694,12 +732,17 @@ class JsonlStorage:
     # ── Recovery ────────────────────────────────────────────────────────────
 
     async def _recover(self, context: Context) -> None:
+        """Load the confirmed state. A writable open also repairs the files: it truncates torn lines
+        and unconfirmed sidecar tails, removes leftover reclaim files, and reclaims sidecar records
+        later commits made unnecessary. A read-only open skips the same records in memory only.
+        """
         main = await self._read_lines(
             self._main_path,
             MAIN_FILE,
             context,
             lambda text, line: _parse_main_marker(text, line),
         )
+        self._main_size = main.size
         previous_seq = 0
         for marker in main.lines:
             if marker.value["seq"] <= previous_seq:
@@ -712,7 +755,11 @@ class JsonlStorage:
         if isinstance(listed, Err):
             raise _error_from_file("directory listing", listed.error)
         for info in listed.value:
-            if info["kind"] == "file" and _is_reclaim_file_name(info["name"]):
+            if (
+                not self._read_only
+                and info["kind"] == "file"
+                and _is_reclaim_file_name(info["name"])
+            ):
                 await self._fs.remove(info["path"], {"force": True}, context)
         sidecar_files = sorted(
             info["name"]
@@ -887,7 +934,7 @@ class JsonlStorage:
                         )
                 elif unconfirmed_at is None:
                     unconfirmed_at = line.start
-            if unconfirmed_at is not None:
+            if unconfirmed_at is not None and not self._read_only:
                 truncated = await self._fs.truncate_file(parsed.path, unconfirmed_at, context)
                 if isinstance(truncated, Err):
                     raise _error_from_file(f"tail truncation of {file}", truncated.error)
@@ -917,7 +964,8 @@ class JsonlStorage:
                 len(retained_lines) < len(confirmed_lines) or len(retained_lines) == 0
             ):
                 reclamations[file] = "".join(_json_line(line.value) for line in retained_lines)
-        await self._reclaim_sidecars(reclamations, context)
+        if not self._read_only:
+            await self._reclaim_sidecars(reclamations, context)
 
         self._current_only_documents.update(current_only_documents)
         for id, live in final_task_is_live.items():
@@ -968,15 +1016,16 @@ class JsonlStorage:
         read = await self._fs.read_binary_file(path, context)
         if isinstance(read, Err):
             if read.error.code == "not_found":
-                return _ParsedFile(path, [])
+                return _ParsedFile(path, [], 0)
             raise _error_from_file(f"read of {name}", read.error)
         data = read.value
         complete_size = len(data)
         if complete_size > 0 and data[complete_size - 1] != 0x0A:
             complete_size = data.rfind(b"\n") + 1
-            truncated = await self._fs.truncate_file(path, complete_size, context)
-            if isinstance(truncated, Err):
-                raise _error_from_file(f"torn-line truncation of {name}", truncated.error)
+            if not self._read_only:
+                truncated = await self._fs.truncate_file(path, complete_size, context)
+                if isinstance(truncated, Err):
+                    raise _error_from_file(f"torn-line truncation of {name}", truncated.error)
         lines: list[_ParsedLine] = []
         start = 0
         line_number = 1
@@ -990,7 +1039,16 @@ class JsonlStorage:
             lines.append(_ParsedLine(parse(text, line_number), start))
             start += len(raw) + 1
             line_number += 1
-        return _ParsedFile(path, lines)
+        return _ParsedFile(path, lines, len(data))
+
+    async def _main_changed(self, context: Context) -> bool:
+        """Whether ``main.jsonl`` changed size since recovery read it. A writer reclaims a sidecar
+        only after appending the marker that allows it, so sidecars read while ``main.jsonl`` stayed
+        the same match its markers; a recovery that failed while it changed may have read a sidecar a
+        newer commit reclaimed.
+        """
+        info = await self._fs.file_info(self._main_path, context)
+        return not isinstance(info, Err) and info.value["size"] != self._main_size
 
     async def _resolve_file(self, file: str, context: Context) -> str:
         path = await self._fs.join_path([self._directory, file], context)

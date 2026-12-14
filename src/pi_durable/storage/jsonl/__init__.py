@@ -5,6 +5,7 @@ from .storage import (
     JsonlStorage,
     JsonlStorageOptions,
     JsonlStoragePoisonedError,
+    JsonlStorageReadOnlyError,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "JsonlStorage",
     "JsonlStorageOptions",
     "JsonlStoragePoisonedError",
+    "JsonlStorageReadOnlyError",
 ]
