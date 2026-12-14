@@ -531,7 +531,7 @@ async def test_rolls_sql_rows_and_sequence_allocation_back_as_one_transaction() 
 
 
 class _GatedCheckHandle:
-    """A transaction handle whose global-ID reads stall on a gate, to catch a call mid-flight."""
+    """A transaction handle whose up-front check reads stall on a gate, to catch a call mid-flight."""
 
     def __init__(self, handle: SqliteExecutor, owner: _GatedCheckDatabase) -> None:
         self._handle = handle
@@ -548,10 +548,12 @@ class _GatedCheckHandle:
 
     def get(self, sql: str, *params: SqliteValue) -> Awaitable[dict[str, Any] | None]:
         if self._owner.armed and "record_type FROM" in sql:
-            return self._owner.stall(self._handle, sql, params)
+            return self._owner.stall("get", self._handle, sql, params)
         return self._handle.get(sql, *params)
 
     def all(self, sql: str, *params: SqliteValue) -> Awaitable[list[dict[str, Any]]]:
+        if self._owner.armed and "record_type FROM" in sql:
+            return self._owner.stall("all", self._handle, sql, params)
         return self._handle.all(sql, *params)
 
 
@@ -565,10 +567,12 @@ class _GatedCheckDatabase:
         self.unblock = asyncio.Event()
 
     async def stall(
-        self, handle: SqliteExecutor, sql: str, params: tuple[SqliteValue, ...]
-    ) -> dict[str, Any] | None:
+        self, kind: str, handle: SqliteExecutor, sql: str, params: tuple[SqliteValue, ...]
+    ) -> Any:
         self.reached.set()
         await self.unblock.wait()
+        if kind == "all":
+            return await handle.all(sql, *params)
         return await handle.get(sql, *params)
 
     def exec(self, sql: str) -> Awaitable[None]:

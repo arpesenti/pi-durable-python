@@ -8,7 +8,6 @@ indexes instead of decoding every row.
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, NotRequired, TypedDict, TypeVar, cast, overload
@@ -34,8 +33,6 @@ from ...types import (
     ConversationRecord,
     Cursor,
     DocumentAddress,
-    DocumentContent,
-    DocumentCreate,
     DocumentPoint,
     DocumentQuery,
     DocumentRecord,
@@ -53,8 +50,19 @@ from ...types import (
     TaskRecord,
 )
 from ..scan import ScanStart, next_cursor, scan_start
+from .commit import (
+    CommitState,
+    DocumentAction,
+    PendingWrites,
+    prepare_document_actions,
+)
 from .database import SqliteDatabase, SqliteExecutor, SqliteValue
 from .migrations import apply_sqlite_migrations_for_schema
+from .rows import address_parts as _address_parts
+from .rows import encode_indexed_string as _encode_indexed_string
+from .rows import is_current_only as _is_current_only
+from .rows import parse_json as _parse_json
+from .rows import scope_columns as _scope_columns
 from .schema import SqliteSchema, create_sqlite_schema
 
 T = TypeVar("T")
@@ -72,19 +80,8 @@ class SqliteStorageOptions(TypedDict):
     prefix: NotRequired[str]
 
 
-@dataclass(frozen=True, slots=True)
-class _ScopeColumns:
-    scope_kind: str
-    owner_id: int
 
 
-@dataclass(frozen=True, slots=True)
-class _AddressParts:
-    kind: str
-    scope_kind: str
-    owner_id: int
-    family: int
-    key_value: str
 
 
 @dataclass(slots=True)
@@ -141,11 +138,13 @@ class _CheckedExecutor:
 
 
 @dataclass(slots=True)
-class _DocumentAction:
-    create: DocumentCreate | None = None
-    copy: dict[str, Any] | None = None
-    content: DocumentContent | None = None
-    retire: bool = False
+class _CheckedBatch:
+    """One batch's checked outcome: its document actions, or the refusal Durable's own rules made."""
+
+    actions: dict[DocumentId, DocumentAction] | None
+    refused: BaseException | None
+
+
 
 
 def _is_safe_int(value: object) -> bool:
@@ -156,18 +155,10 @@ def _is_safe_int(value: object) -> bool:
     )
 
 
-def _parse_json(value: str) -> Any:
-    return json.loads(value)
 
 
-def _encode_json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 
-def _encode_indexed_string(value: str) -> str:
-    """stdlib ``sqlite3`` cannot bind lone surrogates; JSON encoding keeps identities lossless."""
-
-    return json.dumps(value)
 
 
 def _cursor_id(cursor: Cursor | None) -> DocumentId | None:
@@ -196,33 +187,10 @@ def _scan_sql(start: ScanStart) -> tuple[str, int, str]:
     return "id < ?", _MAX_SAFE_INTEGER if start.after is None else start.after, "DESC"
 
 
-def _scope_columns(scope: Any) -> _ScopeColumns:
-    kind = scope["kind"]
-    if kind == "session":
-        return _ScopeColumns("session", 0)
-    if kind == "conversation":
-        return _ScopeColumns("conversation", scope["conversationId"])
-    return _ScopeColumns("task", scope["taskId"])
 
 
-def _address_parts(address: Any) -> _AddressParts:
-    scope = _scope_columns(address["scope"])
-    key = address.get("key")
-    return _AddressParts(
-        kind=_encode_indexed_string(address["kind"]),
-        scope_kind=scope.scope_kind,
-        owner_id=scope.owner_id,
-        family=0 if key is None else 1,
-        key_value=_encode_indexed_string("" if key is None else key),
-    )
 
 
-def _address_key(address: Any) -> str:
-    parts = _address_parts(address)
-    return json.dumps(
-        [parts.kind, parts.scope_kind, parts.owner_id, parts.family, parts.key_value],
-        separators=(",", ":"),
-    )
 
 
 def _is_alive_at(record: DocumentRecord, at: DocumentPoint) -> bool:
@@ -233,8 +201,6 @@ def _is_alive_at(record: DocumentRecord, at: DocumentPoint) -> bool:
     )
 
 
-def _is_current_only(record: Any) -> bool:
-    return record["scope"]["kind"] != "conversation" or record.get("history") == "latest"
 
 
 def _write_id(write: StorageWrite) -> int | None:
@@ -302,39 +268,43 @@ class SqliteStorage:
     ) -> CommitResult:
         """Commit ``batches`` in one SQL transaction, each with its own sequence.
 
-        No savepoints, which Durable Objects do not allow: every batch is checked before it writes
-        anything, so the first batch refused leaves the ones before it stored and writes nothing of
-        its own. A database call that fails during a check is not a refusal -- it rejects the call
-        and the transaction rolls the stored prefix back with it.
+        Each batch is checked before it writes anything, against the state the earlier ones left, and
+        the first one refused ends the batch: the transaction commits the ones before it. No
+        savepoints, which Durable Objects do not allow: the checks run before the writes instead. The
+        checks read the stored state of all batches up front and run in memory, and the accepted
+        batches are written per table in multi-row statements, so a call costs a few statements
+        whatever its number of batches. A batch with a copy reads the copy's source from the
+        database: the batches before it are written first, so a call of many fork batches costs a few
+        statements per fork. A database call that fails is not a refusal -- it rejects the call and
+        the transaction rolls the stored prefix back with it.
         """
 
         self._assert_open()
         seqs: list[Seq] = []
         refused: list[BaseException] = []
         candidate_next_id = self._next_id
-        calls = _CheckCalls()
 
         async def run_transaction(transaction: SqliteExecutor) -> None:
             nonlocal candidate_next_id
             metadata = await self._read_metadata(transaction)
             next_seq = int(metadata["next_seq"])
-            checked = _CheckedExecutor(transaction, calls)
+            # A failure of the database rejects the call and rolls back the batches before it with it.
+            state = await CommitState.read(transaction, self._schema.tables, batches)
+            pending = PendingWrites()
             for writes in batches:
-                calls.failed = False
-                try:
-                    # A copy resolves against what the transaction already holds, and Durable's own
-                    # rules must pass before the batch writes anything.
-                    document_actions = await self._checked_batch(checked, writes)
-                except Exception as error:
-                    if calls.failed:
-                        raise
-                    refused.append(error)
+                checked = await self._checked_batch(transaction, state, pending, writes)
+                if checked.refused is not None:
+                    refused.append(checked.refused)
                     break
+                actions = checked.actions
+                assert actions is not None
                 seq = seq_from_number(next_seq)
                 next_seq += 1
-                await self._apply_batch(transaction, writes, document_actions, seq)
+                state.apply(writes, actions, seq)
+                pending.add(writes, actions, seq, state)
                 seqs.append(seq)
                 candidate_next_id = max(candidate_next_id, self._candidate_next_id(writes))
+            await pending.flush(transaction, self._schema.tables)
             if seqs:
                 await self._write_metadata(
                     transaction, max(int(metadata["next_id"]), candidate_next_id), next_seq
@@ -348,6 +318,80 @@ class SqliteStorage:
         if refused:
             return {"stored": len(seqs), "refused": refused[0]}
         return {"stored": len(seqs)}
+
+    async def _checked_batch(
+        self,
+        transaction: SqliteExecutor,
+        state: CommitState,
+        pending: PendingWrites,
+        writes: Sequence[StorageWrite],
+    ) -> _CheckedBatch:
+        """Durable's own checks of one batch, against what the batches before it left: its document
+        actions, or its refusal. Only these checks refuse; a failure of a database call rejects. A
+        copy reads its source from the database, so the batches before it are written first.
+        """
+
+        try:
+            actions = prepare_document_actions(writes)
+            state.check(writes, actions)
+        except Exception as error:
+            return _CheckedBatch(actions=None, refused=error)
+        if not any(action.copy is not None for action in actions.values()):
+            return _CheckedBatch(actions=actions, refused=None)
+        await pending.flush(transaction, self._schema.tables)
+        calls = _CheckCalls()
+        try:
+            await self._resolve_copies(_CheckedExecutor(transaction, calls), actions)
+        except Exception as error:
+            if calls.failed:
+                raise
+            return _CheckedBatch(actions=None, refused=error)
+        return _CheckedBatch(actions=actions, refused=None)
+
+    async def _resolve_copies(
+        self,
+        executor: SqliteExecutor,
+        actions: dict[DocumentId, DocumentAction],
+    ) -> None:
+        """Resolve each copy to a base of its source's state before this batch, which may not change
+        the source.
+        """
+
+        for doc_id, action in actions.items():
+            if action.copy is None:
+                continue
+            try:
+                stored = await self._materialize_document(
+                    executor,
+                    action.copy["id"],
+                    action.copy["at"],
+                )
+                if stored is None:
+                    raise RuntimeError(
+                        f"Fork source document {action.copy['id']} cannot be read"
+                    )
+                create = action.create
+                assert create is not None
+                source_record = stored["record"]
+                if (
+                    source_record["scope"]["kind"] != "conversation"
+                    or create["scope"]["kind"] != "conversation"
+                    or source_record["kind"] != create["kind"]
+                    or source_record.get("key") != create.get("key")
+                    or source_record.get("history") != create.get("history")
+                    or source_record.get("fork") != create.get("fork")
+                ):
+                    raise RuntimeError(
+                        f"Fork source document {action.copy['id']} "
+                        "does not match the copied record"
+                    )
+                action.content = {
+                    "kind": "base",
+                    "version": stored["version"],
+                    "value": stored["value"],
+                }
+            except Exception as error:
+                raise RuntimeError(f"Document copy {doc_id} was rejected") from error
 
     async def _read_metadata(self, executor: SqliteExecutor) -> dict[str, Any]:
         metadata = await executor.get(
@@ -900,36 +944,8 @@ class SqliteStorage:
 
     # ── Commit validation and application ───────────────────────────────────
 
-    async def _checked_batch(
-        self, executor: SqliteExecutor, writes: Sequence[StorageWrite]
-    ) -> dict[DocumentId, _DocumentAction]:
-        """Durable's own checks of one batch, before it writes anything."""
 
-        document_actions = self._prepare_document_actions(writes)
-        await self._check_batch(executor, writes, document_actions)
-        return document_actions
 
-    async def _check_batch(
-        self,
-        executor: SqliteExecutor,
-        writes: Sequence[StorageWrite],
-        document_actions: dict[DocumentId, _DocumentAction],
-    ) -> None:
-        """Durable's own checks of one batch, before it writes anything."""
-
-        await self._check_global_ids(executor, writes)
-        await self._check_document_actions(executor, document_actions)
-
-    async def _apply_batch(
-        self,
-        executor: SqliteExecutor,
-        writes: Sequence[StorageWrite],
-        document_actions: dict[DocumentId, _DocumentAction],
-        seq: Seq,
-    ) -> None:
-        for write in writes:
-            await self._apply_table_write(executor, write, seq)
-        await self._apply_document_actions(executor, document_actions, seq)
 
     def _candidate_next_id(self, writes: Sequence[StorageWrite]) -> int:
         next_id = self._next_id
@@ -939,330 +955,12 @@ class SqliteStorage:
                 next_id = max(next_id, id + 1)
         return next_id
 
-    async def _check_global_ids(
-        self,
-        executor: SqliteExecutor,
-        writes: Sequence[StorageWrite],
-    ) -> None:
-        record_ids = self._schema.tables["recordIds"]
-        claimed: dict[int, str] = {}
-        for write in writes:
-            kind = write["type"]
-            if kind in ("document.change", "document.retire"):
-                continue
-            is_document = kind in ("document.create", "document.copy")
-            table = "document" if is_document else kind
-            id = _write_id(write)
-            assert id is not None
-            row = await executor.get(
-                f"SELECT record_type FROM {record_ids} WHERE id = ?", id
-            )
-            existing = None if row is None else row["record_type"]
-            earlier = claimed.get(id)
-            if table in ("conversation", "entry", "document"):
-                if existing is not None:
-                    raise RuntimeError(f"ID {id} already belongs to {existing}")
-                if earlier is not None:
-                    raise RuntimeError(f"ID {id} is written more than once")
-            else:
-                if existing is not None and existing != table:
-                    raise RuntimeError(f"ID {id} already belongs to {existing}")
-                if earlier is not None and earlier != table:
-                    raise RuntimeError(f"ID {id} is written as two record types")
-            claimed[id] = table
 
-    def _prepare_document_actions(
-        self,
-        writes: Sequence[StorageWrite],
-    ) -> dict[DocumentId, _DocumentAction]:
-        actions: dict[DocumentId, _DocumentAction] = {}
-        for write in writes:
-            item = cast(dict[str, Any], write)
-            kind = item["type"]
-            if kind not in (
-                "document.create",
-                "document.copy",
-                "document.change",
-                "document.retire",
-            ):
-                continue
-            id = item["record"]["id"] if kind in ("document.create", "document.copy") else item["id"]
-            action = actions.get(id)
-            if action is None:
-                action = _DocumentAction()
-                actions[id] = action
-            if kind in ("document.create", "document.copy"):
-                if (
-                    action.create is not None
-                    or action.content is not None
-                    or action.copy is not None
-                ):
-                    raise RuntimeError(f"Document {id} has more than one content command")
-                action.create = item["record"]
-                if kind == "document.create":
-                    action.content = item["content"]
-                else:
-                    action.copy = dict(item["source"])
-            elif kind == "document.change":
-                if action.content is not None or action.copy is not None:
-                    raise RuntimeError(f"Document {id} has more than one content command")
-                action.content = item["content"]
-            else:
-                if action.retire:
-                    raise RuntimeError(f"Document {id} is retired more than once")
-                action.retire = True
-        return actions
 
-    async def _check_document_actions(
-        self,
-        executor: SqliteExecutor,
-        actions: dict[DocumentId, _DocumentAction],
-    ) -> None:
-        documents = self._schema.tables["documents"]
-        revisions = self._schema.tables["documentRevisions"]
-        live_counts: dict[str, int] = {}
-        for id, action in actions.items():
-            if action.copy is not None and action.copy["id"] in actions:
-                raise RuntimeError(f"Document copy {id} source is changed in the copy batch")
-            row = await executor.get(f"SELECT record FROM {documents} WHERE id = ?", id)
-            existing = None if row is None else cast(DocumentRecord, _parse_json(row["record"]))
-            if action.create is None and existing is None:
-                raise RuntimeError(f"Unknown document: {id}")
-            if action.create is not None and existing is not None:
-                raise RuntimeError(f"Document {id} already exists")
-            if existing is not None and "retiredAt" in existing:
-                raise RuntimeError(f"Document {id} is retired")
-            if action.content is not None and action.content["kind"] == "delta":
-                previous = await executor.get(
-                    f"SELECT version FROM {revisions} WHERE document_id = ? "
-                    "ORDER BY seq DESC LIMIT 1",
-                    id,
-                )
-                if previous is None:
-                    raise RuntimeError(f"Document {id} delta has no base")
-                if previous["version"] != action.content["version"]:
-                    raise RuntimeError(f"Document {id} version transition requires a base")
-            record = action.create if action.create is not None else existing
-            assert record is not None
-            key = _address_key(record)
-            live = live_counts.get(key)
-            if live is None:
-                current = await self._current_document_id(executor, record)
-                live = 0 if current is None else 1
-            if action.retire and existing is not None:
-                live -= 1
-            if action.create is not None and not action.retire:
-                live += 1
-            live_counts[key] = live
-        for live in live_counts.values():
-            if live > 1:
-                raise RuntimeError("Document address already has a current incarnation")
 
-    async def _current_document_id(
-        self,
-        executor: SqliteExecutor,
-        address: DocumentAddress | DocumentCreate | DocumentRecord,
-    ) -> DocumentId | None:
-        parts = _address_parts(address)
-        row = await executor.get(
-            f"SELECT id FROM {self._schema.tables['documents']} WHERE kind = ? "
-            "AND scope_kind = ? AND owner_id = ? AND family = ? AND key_value = ? "
-            "AND retired_at IS NULL LIMIT 1",
-            parts.kind,
-            parts.scope_kind,
-            parts.owner_id,
-            parts.family,
-            parts.key_value,
-        )
-        return None if row is None else id_from_number(row["id"])
 
-    async def _apply_table_write(
-        self,
-        executor: SqliteExecutor,
-        write: StorageWrite,
-        seq: Seq,
-    ) -> None:
-        tables = self._schema.tables
-        item = cast(dict[str, Any], write)
-        kind = item["type"]
-        if kind == "conversation":
-            value = item["value"]
-            await self._claim_id(executor, value["id"], "conversation")
-            owner = value.get("owner")
-            await executor.run(
-                f"INSERT INTO {tables['conversations']} "
-                "(id, owner_conversation_id, owner_task_id, record) VALUES (?, ?, ?, ?)",
-                value["id"],
-                None if owner is None else owner["conversationId"],
-                None if owner is None else owner["taskId"],
-                _encode_json(value),
-            )
-        elif kind == "entry":
-            value = item["value"]
-            await self._claim_id(executor, value["id"], "entry")
-            await executor.run(
-                f"INSERT INTO {tables['entries']} "
-                "(id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?)",
-                value["id"],
-                value["conversationId"],
-                value.get("head"),
-                seq,
-                _encode_json(value),
-            )
-        elif kind == "task":
-            value = item["value"]
-            await self._claim_id(executor, value["id"], "task")
-            await executor.run(
-                f"INSERT INTO {tables['tasks']} "
-                "(id, conversation_id, kind, status, abort_requested, background, record) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET conversation_id = excluded.conversation_id, "
-                "kind = excluded.kind, status = excluded.status, "
-                "abort_requested = excluded.abort_requested, "
-                "background = excluded.background, record = excluded.record",
-                value["id"],
-                value["conversationId"],
-                _encode_indexed_string(value["kind"]),
-                value["state"]["status"],
-                1 if value["abortRequested"] else 0,
-                1 if value["background"] else 0,
-                _encode_json(value),
-            )
-        elif kind == "submission":
-            value = item["value"]
-            await self._claim_id(executor, value["id"], "submission")
-            request_id = value.get("requestId")
-            await executor.run(
-                f"INSERT INTO {tables['submissions']} "
-                "(id, conversation_id, request_id, status, record) VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET conversation_id = excluded.conversation_id, "
-                "request_id = excluded.request_id, status = excluded.status, "
-                "record = excluded.record",
-                value["id"],
-                value["conversationId"],
-                None if request_id is None else _encode_indexed_string(request_id),
-                value["status"],
-                _encode_json(value),
-            )
 
-    async def _claim_id(
-        self,
-        executor: SqliteExecutor,
-        id: int,
-        table: str,
-    ) -> None:
-        await executor.run(
-            f"INSERT OR IGNORE INTO {self._schema.tables['recordIds']} "
-            "(id, record_type) VALUES (?, ?)",
-            id,
-            table,
-        )
 
-    async def _apply_document_actions(
-        self,
-        executor: SqliteExecutor,
-        actions: dict[DocumentId, _DocumentAction],
-        seq: Seq,
-    ) -> None:
-        tables = self._schema.tables
-        documents = tables["documents"]
-        revisions = tables["documentRevisions"]
-        for id, action in actions.items():
-            content = action.content
-            if action.copy is not None:
-                try:
-                    stored = await self._materialize_document(
-                        executor,
-                        action.copy["id"],
-                        action.copy["at"],
-                    )
-                    if stored is None:
-                        raise RuntimeError(
-                            f"Fork source document {action.copy['id']} cannot be read"
-                        )
-                    create = action.create
-                    assert create is not None
-                    source_record = stored["record"]
-                    if (
-                        source_record["scope"]["kind"] != "conversation"
-                        or create["scope"]["kind"] != "conversation"
-                        or source_record["kind"] != create["kind"]
-                        or source_record.get("key") != create.get("key")
-                        or source_record.get("history") != create.get("history")
-                        or source_record.get("fork") != create.get("fork")
-                    ):
-                        raise RuntimeError(
-                            f"Fork source document {action.copy['id']} "
-                            "does not match the copied record"
-                        )
-                    content = {
-                        "kind": "base",
-                        "version": stored["version"],
-                        "value": stored["value"],
-                    }
-                except Exception as error:
-                    raise RuntimeError(f"Document copy {id} was rejected") from error
-            if action.create is not None:
-                record = cast(
-                    DocumentRecord,
-                    {
-                        **action.create,
-                        "createdAt": seq,
-                        **({"retiredAt": seq} if action.retire else {}),
-                    },
-                )
-                parts = _address_parts(record)
-                await self._claim_id(executor, id, "document")
-                await executor.run(
-                    f"INSERT INTO {documents} (id, kind, family, key_value, scope_kind, "
-                    "owner_id, created_at, retired_at, record) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    id,
-                    parts.kind,
-                    parts.family,
-                    parts.key_value,
-                    parts.scope_kind,
-                    parts.owner_id,
-                    seq,
-                    seq if action.retire else None,
-                    _encode_json(record),
-                )
-            else:
-                row = await executor.get(f"SELECT record FROM {documents} WHERE id = ?", id)
-                assert row is not None
-                record = cast(DocumentRecord, _parse_json(row["record"]))
-            if content is not None:
-                if content["kind"] == "base" and _is_current_only(record):
-                    await executor.run(
-                        f"DELETE FROM {revisions} WHERE document_id = ?", id
-                    )
-                encoded = (
-                    _encode_json(content["value"])
-                    if content["kind"] == "base"
-                    else _encode_json(content["ops"])
-                )
-                await executor.run(
-                    f"INSERT INTO {revisions} (document_id, seq, kind, version, content) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    id,
-                    seq,
-                    content["kind"],
-                    content["version"],
-                    encoded,
-                )
-            if action.retire:
-                if action.create is None:
-                    record = cast(DocumentRecord, {**record, "retiredAt": seq})
-                    await executor.run(
-                        f"UPDATE {documents} SET retired_at = ?, record = ? WHERE id = ?",
-                        seq,
-                        _encode_json(record),
-                        id,
-                    )
-                if _is_current_only(record):
-                    await executor.run(
-                        f"DELETE FROM {revisions} WHERE document_id = ?", id
-                    )
 
     def _assert_open(self) -> None:
         if self._closed:
