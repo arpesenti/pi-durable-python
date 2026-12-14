@@ -46,6 +46,22 @@ def one_step(name: str, run: Any, abort: Any = None) -> Any:
     )
 
 
+def gated(name: str, gate: asyncio.Future[Any]) -> Any:
+    """A one-step task that completes once ``gate`` resolves; upstream's ``gated()``."""
+
+    async def run(_task: Any, runtime: Any, ctx: Any) -> None:
+        await gate
+        await runtime.commit(lambda: completed(None), ctx)
+
+    return one_step(name, run)
+
+
+class _PublishableStorage(ControlledStorage):
+    """A ControlledStorage that can carry the optional ``publishing`` scope a test installs."""
+
+    publishing: Any = None
+
+
 async def start(conversation: Any, task: Any, background: bool = False, input: Any = None) -> TaskId:
     return await conversation.commit(
         lambda tx: tx.create_task(
@@ -1578,3 +1594,210 @@ def test_hook_rejects_a_handler_name_outside_the_builtin_tasks_hooks() -> None:
     hook(ToolTask, {"beforeTool": lambda: None})
     hook(CompactionTask, {"beforeCompact": lambda: None})
     hook(one_step("test.hooks-free", lambda *_args: None), {"ping": lambda: None})
+
+
+# ─── The scheduler's races while a pass plans (#11892) ─────────────────────
+
+
+# The two cases below pin the interleavings upstream's #11892 fix protects: a held publication
+# released mid-pass, so a pass planning against a stale candidate set cannot erase the task the
+# publication just made a candidate. The port's reservation region re-runs while a read key has an
+# unpublished writer, so it converges on these interleavings on its own; the fix ports the mechanism
+# that makes the guarantee structural — a pass takes its candidates out of the set while it plans —
+# rather than timing-dependent.
+
+
+async def test_finalizes_a_holder_whose_last_child_is_published_while_a_finalize_pass_plans() -> None:
+    storage = _PublishableStorage()
+    gate = deferred()
+
+    def holder(name: str, child: Any) -> Any:
+        async def run(task: Any, runtime: Any, ctx: Any) -> None:
+            async def create(tx: Any) -> None:
+                await tx.create_task(child, None, {"ownership": {"kind": "task", "taskId": task["id"]}})
+
+            await runtime.commit(create, ctx)
+            # The child is still live: the outcome is held as `completing` until a pass finalizes it.
+            await runtime.commit(lambda: completed(None), ctx)
+
+        return one_step(name, run)
+
+    held_child = gated("test.held-child", gate.promise)
+    other_child = gated("test.other-child", gate.promise)
+    held = holder("test.held", held_child)
+    other = holder("test.other", other_child)
+    opened = await open_root([held_child, other_child, held, other], {"storage": storage})
+    harness, root = opened["harness"], opened["root"]
+    other_id = await start(root, other)
+    held_id = await start(root, held)
+    harness.resume()
+
+    async def status(id: Any) -> Any:
+        record = await harness.get_task(id, context)
+        return None if record is None else record["state"]["status"]
+
+    async def both_completing() -> bool:
+        return (await status(other_id)) == "completing" and (await status(held_id)) == "completing"
+
+    await eventually(both_completing, timeout=5.0)
+    await flush()
+    # Both children end together. The other child's publication asks for a finalize pass over its holder
+    # alone; the held child's terminal record is published from that pass's decision region, after the
+    # pass took its checks.
+    def held_child_ended() -> bool:
+        if not storage.commits:
+            return False
+        return any(
+            write["type"] == "task"
+            and write["value"]["kind"] == "test.held-child"
+            and write["value"]["state"]["status"] == "terminal"
+            for write in storage.commits[-1]
+        )
+
+    state: dict[str, Any] = {"held": None, "released": False}
+
+    def publishing(publish: Any, _ctx: Any) -> None:
+        if not state["released"] and state["held"] is None and held_child_ended():
+            state["held"] = publish
+        else:
+            publish()
+
+    storage.publishing = publishing
+    touch = harness.touch
+
+    def touching(key: str) -> Any:
+        if state["held"] is not None and key == f"task:{other_id}":
+            publish = state["held"]
+            state["held"] = None
+            state["released"] = True
+            asyncio.get_running_loop().call_soon(publish)
+        return touch(key)
+
+    harness.touch = touching
+    gate.resolve()
+
+    async def released() -> bool:
+        return state["released"]
+
+    await eventually(released, timeout=5.0)
+
+    async def held_terminal() -> bool:
+        return (await status(held_id)) == "terminal"
+
+    await eventually(held_terminal, timeout=5.0)
+    assert (await status(other_id)) == "terminal"
+    await harness.close(context)
+
+
+async def test_runs_a_waiter_whose_last_dependency_is_published_while_a_reservation_pass_plans() -> None:
+    storage = _PublishableStorage()
+    gate = deferred()
+    on: list[Any] = []
+    child = gated("test.held-child", gate.promise)
+
+    async def run_parent(task: Any, runtime: Any, ctx: Any) -> None:
+        async def create(tx: Any) -> None:
+            child_id = await tx.create_task(
+                child, None, {"ownership": {"kind": "task", "taskId": task["id"]}}
+            )
+            on.extend([task["id"], child_id])
+
+        await runtime.commit(create, ctx)
+        # The child is still live: the outcome is held as `completing` until a reconcile pass finalizes it.
+        await runtime.commit(lambda: completed(None), ctx)
+
+    parent = one_step("test.held-parent", run_parent)
+
+    async def wait(task: Any, runtime: Any, ctx: Any) -> None:
+        await runtime.commit(
+            lambda: {
+                "status": "waiting",
+                "checkpoint": {"phase": "resume"},
+                "on": on,
+                "policy": "allSettled",
+            },
+            ctx,
+        )
+
+    async def resume(task: Any, runtime: Any, ctx: Any) -> None:
+        await runtime.commit(lambda: completed(None), ctx)
+
+    async def abort(task: Any, runtime: Any, ctx: Any) -> None:
+        await runtime.commit(lambda: aborted_with("test"), ctx)
+
+    waiter = define_task(
+        {
+            "name": "test.waiter",
+            "version": 1,
+            "initial": lambda _input: {"phase": "wait"},
+            "phases": {"wait": wait, "resume": resume},
+            "abort": abort,
+        }
+    )
+    opened = await open_root([parent, child, waiter], {"storage": storage})
+    harness, root = opened["harness"], opened["root"]
+    parent_id = await start(root, parent)
+    harness.resume()
+
+    async def parent_completing() -> bool:
+        record = await harness.get_task(parent_id, context)
+        return record is not None and record["state"]["status"] == "completing"
+
+    await eventually(parent_completing, timeout=5.0)
+    waiter_id = await root.commit(
+        lambda tx: tx.create_task(waiter, None, {"ownership": {"kind": "conversation"}}),
+        context,
+    )
+
+    async def waiter_waiting() -> bool:
+        record = await harness.get_task(waiter_id, context)
+        return record is not None and record["state"]["status"] == "waiting"
+
+    await eventually(waiter_waiting, timeout=5.0)
+    await flush()
+    # The waiter waits on the parent and its child. The child's publication makes the waiter a candidate
+    # and asks for the reconcile pass that finalizes the parent, admitted before the reservation pass. The
+    # parent's terminal record is held until that pass, which still sees the parent live, has decided to
+    # drop the waiter; it is published before the pass applies that decision.
+    def parent_ended() -> bool:
+        return any(
+            write["type"] == "task"
+            and write["value"]["id"] == parent_id
+            and write["value"]["state"]["status"] == "terminal"
+            for batch in storage.commits
+            for write in batch
+        )
+
+    state: dict[str, Any] = {"held": None, "released": False}
+
+    def publishing(publish: Any, _ctx: Any) -> None:
+        if not state["released"] and state["held"] is None and parent_ended():
+            state["held"] = publish
+        else:
+            publish()
+
+    storage.publishing = publishing
+    touch = harness.touch
+
+    def touching(key: str) -> Any:
+        if state["held"] is not None and key == f"task:{waiter_id}":
+            publish = state["held"]
+            state["held"] = None
+            state["released"] = True
+            asyncio.get_running_loop().call_soon(publish)
+        return touch(key)
+
+    harness.touch = touching
+    gate.resolve()
+
+    async def released() -> bool:
+        return state["released"]
+
+    await eventually(released, timeout=5.0)
+
+    async def waiter_terminal() -> bool:
+        record = await harness.get_task(waiter_id, context)
+        return record is not None and record["state"]["status"] == "terminal"
+
+    await eventually(waiter_terminal, timeout=5.0)
+    await harness.close(context)
